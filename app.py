@@ -29,10 +29,12 @@ PRIME8_BADGE_WIDTH = 148
 PRIME8_BADGE_X = 336
 PRIME8_BADGE_Y = 20
 
-# Prime 8 Banner Alignment (মিনি ব্যানারের ওপরের লেভেলে ব্যানার মেলানোর মাপ)
-PRIME8_BANNER_OFFSET_Y = 38    # ব্যানার ওপর থেকে নামবে (মিনি ব্যানারের ওপরের সমান হবে)
-PRIME8_BANNER_HEIGHT = 330      # ব্যানারের উচ্চতা
-PRIME8_NAME_FONT_SIZE = 88      # Prime 8-এর জন্য মার্জিত ছোট নাম সাইজ
+# Prime 8 Banner & Name Alignment
+PRIME8_BANNER_OFFSET_Y = 38     # ব্যানার ওপর থেকে মিনি ব্যানারের সমান নিচে নামবে
+PRIME8_BANNER_HEIGHT = 330       # ব্যানারের উচ্চতা
+PRIME8_NAME_FONT_SIZE = 88       # নামের ফন্ট সাইজ
+PRIME8_NAME_SHIFT_X = 100        # নাম হালকা ডানে সরানোর মাপ
+PRIME8_NAME_OFFSET_Y = 32        # নাম নরমালের মতো ওপরের দিকে বসানোর মাপ
 # =======================================================
 
 # Exact Prime Level total points thresholds
@@ -317,7 +319,7 @@ def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500
             return canvas.resize((canvas_size, canvas_size), LANCZOS_FILTER)
         return canvas
 
-    # /banner রিকোয়েস্টে দৃশ্যমান অংশ পুরোপুরি স্কেল হবে (কোনো প্রান্ত কাটা পড়বে না)
+    # /banner রিকোয়েস্টে ফ্রেমের চারপাশের অপ্রয়োজনীয় স্বচ্ছ অংশ বাদ দিয়ে উচ্চতা সমান করবে
     bbox = canvas.getchannel("A").getbbox()
     if bbox:
         pad = 2
@@ -376,7 +378,7 @@ def process_banner_image(
         banner_paste_x = max(0, av_w - banner_overlap)
         final_w = banner_paste_x + new_banner_w
 
-        # ✅ ব্যাকগ্রাউন্ড পিওর ব্ল্যাক করা হলো (যাতে ব্রাউজারে কোনো সাদা দাগ না থাকে)
+        # সলিড ব্ল্যাক ব্যাকগ্রাউন্ড
         combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (0, 0, 0, 255))
 
         # ১. ব্যানার পেস্ট
@@ -384,10 +386,10 @@ def process_banner_image(
         # ২. ফ্রেমসহ সম্পূর্ণ মিনি ব্যানার উপরে পেস্ট
         combined.paste(avatar_img, (0, 0), avatar_img)
 
-        text_x = banner_paste_x + 65
-        # নাম ছোট সাইজে ব্যানারের ঠিক মাঝ বরাবর অ্যাডজাস্ট
+        # ✅ নাম হালকা ডানে এবং নরমাল ব্যানারের মতো ওপরে প্লেস করা হলো
+        text_x = banner_paste_x + PRIME8_NAME_SHIFT_X
+        name_y = banner_offset_y + PRIME8_NAME_OFFSET_Y
         name_font_size = PRIME8_NAME_FONT_SIZE
-        name_y = banner_offset_y + max(20, (banner_h - 75) // 2)
         lvl_box_y = banner_offset_y + banner_h
     else:
         new_banner_w = max(600, int(TARGET_HEIGHT * (b_w / b_h) * 2) if b_h else 800)
@@ -401,8 +403,8 @@ def process_banner_image(
         combined.paste(banner_img, (av_w, 0), banner_img)
 
         text_x = av_w + 65
-        name_font_size = 105
         name_y = 40
+        name_font_size = 105
         lvl_box_y = TARGET_HEIGHT
 
     draw = ImageDraw.Draw(combined)
@@ -421,7 +423,7 @@ def process_banner_image(
             fnt = load_font(sz, bold=True)
         return fnt
 
-    max_text_w = max(200, new_banner_w - 90)
+    max_text_w = max(200, new_banner_w - 130)
     font_large = fit_font(name, name_font_size, 45, max_text_w)
     font_level = load_font(50, bold=True)
 
