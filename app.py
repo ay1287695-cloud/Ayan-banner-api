@@ -20,7 +20,7 @@ BANNER_START_Y = 0.29
 BANNER_END_X = 0.81
 BANNER_END_Y = 0.65
 
-# Prime 8 Mini Avatar positioning (500x500 canvas)
+# Prime 8 Avatar positioning (scales cleanly for both /mini 500x500 & /banner 400x400)
 PRIME8_CANVAS = 500
 PRIME8_AV_SIZE = 396
 PRIME8_AV_X = 52
@@ -30,7 +30,7 @@ PRIME8_BADGE_X = 336
 PRIME8_BADGE_Y = 20
 # =======================================================
 
-# Exact Prime Level total points thresholds
+# Exact Prime Level total points thresholds (fallback if field 76 is absent)
 PRIME_THRESHOLDS = [
     (8, 200000),
     (7, 120000),
@@ -280,6 +280,38 @@ def _crop_avatar_square(avatar_bytes: Optional[bytes], target_height: int = 400)
     return avatar_img.crop((left, top, right, bottom))
 
 
+def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500) -> Image.Image:
+    canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+
+    scale = canvas_size / PRIME8_CANVAS
+    av_size = int(PRIME8_AV_SIZE * scale)
+    av_x = int(PRIME8_AV_X * scale)
+    av_y = int(PRIME8_AV_Y * scale)
+
+    av = _crop_avatar_square(avatar_bytes, av_size)
+    canvas.paste(av, (av_x, av_y), av)
+
+    if os.path.exists(PRIME8_FRAME_PATH):
+        frame_img = Image.open(PRIME8_FRAME_PATH).convert("RGBA").resize((canvas_size, canvas_size), LANCZOS_FILTER)
+        canvas = Image.alpha_composite(canvas, frame_img)
+
+    if os.path.exists(PRIME8_BADGE_PATH):
+        badge_img = Image.open(PRIME8_BADGE_PATH).convert("RGBA")
+        alpha_bbox = badge_img.getchannel("A").getbbox()
+        if alpha_bbox:
+            badge_img = badge_img.crop(alpha_bbox)
+        bw = int(PRIME8_BADGE_WIDTH * scale)
+        bh = max(1, int(bw * (badge_img.height / badge_img.width)))
+        bx = int(PRIME8_BADGE_X * scale)
+        by = int(PRIME8_BADGE_Y * scale)
+        badge_img = badge_img.resize((bw, bh), LANCZOS_FILTER)
+        badge_layer = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+        badge_layer.paste(badge_img, (bx, by), badge_img)
+        canvas = Image.alpha_composite(canvas, badge_layer)
+
+    return canvas
+
+
 # ================= IMAGE PROCESS =================
 def process_banner_image(
     data: Dict[str, Any],
@@ -287,7 +319,11 @@ def process_banner_image(
     banner_bytes: Optional[bytes],
 ) -> io.BytesIO:
     TARGET_HEIGHT = 400
-    avatar_img = _crop_avatar_square(avatar_bytes, TARGET_HEIGHT)
+    is_prime8 = bool(data.get("IsPrime8"))
+    if is_prime8 and os.path.exists(PRIME8_FRAME_PATH):
+        avatar_img = _compose_prime8_avatar(avatar_bytes, TARGET_HEIGHT)
+    else:
+        avatar_img = _crop_avatar_square(avatar_bytes, TARGET_HEIGHT)
     av_w, _ = avatar_img.size
 
     banner_img = bytes_to_image(banner_bytes)
@@ -371,38 +407,12 @@ def process_banner_image(
 
 
 def process_mini_image(avatar_bytes: bytes, is_prime8: bool = False) -> io.BytesIO:
-    # Prime 1-7 বা Prime না থাকলে নরমাল 400x400 Avatar
-    if not is_prime8 or not os.path.exists(PRIME8_FRAME_PATH):
-        avatar_img = _crop_avatar_square(avatar_bytes, 400)
-        img_io = io.BytesIO()
-        avatar_img.save(img_io, "PNG")
-        img_io.seek(0)
-        return img_io
-
-    # Prime 8: Real frame + Real "8" badge overlay on transparent 500x500 canvas
-    S = PRIME8_CANVAS
-    canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-
-    av = _crop_avatar_square(avatar_bytes, PRIME8_AV_SIZE)
-    canvas.paste(av, (PRIME8_AV_X, PRIME8_AV_Y), av)
-
-    frame_img = Image.open(PRIME8_FRAME_PATH).convert("RGBA").resize((S, S), LANCZOS_FILTER)
-    canvas = Image.alpha_composite(canvas, frame_img)
-
-    if os.path.exists(PRIME8_BADGE_PATH):
-        badge_img = Image.open(PRIME8_BADGE_PATH).convert("RGBA")
-        alpha_bbox = badge_img.getchannel("A").getbbox()
-        if alpha_bbox:
-            badge_img = badge_img.crop(alpha_bbox)
-        bw = PRIME8_BADGE_WIDTH
-        bh = max(1, int(bw * (badge_img.height / badge_img.width)))
-        badge_img = badge_img.resize((bw, bh), LANCZOS_FILTER)
-        badge_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        badge_layer.paste(badge_img, (PRIME8_BADGE_X, PRIME8_BADGE_Y), badge_img)
-        canvas = Image.alpha_composite(canvas, badge_layer)
-
+    if is_prime8 and os.path.exists(PRIME8_FRAME_PATH):
+        out_img = _compose_prime8_avatar(avatar_bytes, PRIME8_CANVAS)
+    else:
+        out_img = _crop_avatar_square(avatar_bytes, 400)
     img_io = io.BytesIO()
-    canvas.save(img_io, "PNG")
+    out_img.save(img_io, "PNG")
     img_io.seek(0)
     return img_io
 
