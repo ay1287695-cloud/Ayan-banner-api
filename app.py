@@ -11,15 +11,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageDraw, ImageFont
 
 # ================= ADJUSTMENT SETTINGS =================
-AVATAR_ZOOM = 1.06
+AVATAR_ZOOM = 1.26
 AVATAR_SHIFT_Y = 0
 AVATAR_SHIFT_X = 0
 
-BANNER_START_X = 0.06
-BANNER_START_Y = 0.22
-BANNER_END_X = 0.94
-BANNER_END_Y = 0.78
-BANNER_TARGET_W = 1040
+BANNER_START_X = 0.25
+BANNER_START_Y = 0.29
+BANNER_END_X = 0.81
+BANNER_END_Y = 0.65
 # =======================================================
 
 INFO_API_URL = os.environ.get("INFO_API_URL", "https://ayan-ob55-info.vercel.app/info").strip()
@@ -57,7 +56,8 @@ def load_font(size: int, bold: bool = False):
 
 
 def _clean_render_text(t: Any) -> str:
-    return re.sub(r"[\uE000-\uF8FF]", "", str(t or "")).strip()
+    s = re.sub(r"[\uE000-\uF8FF]", "", str(t or ""))
+    return s.strip()
 
 
 # ================= DATA EXTRACTION =================
@@ -74,6 +74,28 @@ def _pick_val(sources: List[Dict[str, Any]], keys: List[str], default: Any = Non
             if val not in (None, ""):
                 return val
     return default
+
+
+def _deep_find_key(obj: Any, keys: List[str], depth: int = 0):
+    if depth > 5:
+        return None
+    if isinstance(obj, dict):
+        lower_map = {str(k).lower(): v for k, v in obj.items()}
+        for k in keys:
+            v = lower_map.get(k.lower())
+            if v not in (None, "", 0) and not isinstance(v, (dict, list)):
+                return v
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                res = _deep_find_key(v, keys, depth + 1)
+                if res not in (None, "", 0):
+                    return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = _deep_find_key(item, keys, depth + 1)
+            if res not in (None, "", 0):
+                return res
+    return None
 
 
 def _extract_player_data(raw: Any) -> Dict[str, Any]:
@@ -105,6 +127,9 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     level = _pick_val(basic_sources, ["Level", "AccountLevel", "level", "lvl"], None)
     avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
     banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
+    pin_id = _pick_val(basic_sources, ["PinId", "pinId", "pin_id", "pin"], 0)
+    if not pin_id:
+        pin_id = _deep_find_key(raw, ["PinId", "pinId", "pin_id"]) or 0
 
     # Free Fire ID rule: 901... = Banner, 902... = Avatar
     av_s = str(avatar_id or "").strip()
@@ -114,6 +139,7 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
 
     avatar_url = _pick_val(basic_sources, ["avatarUrl", "avatar_url", "headPicUrl"], "")
     banner_url = _pick_val(basic_sources, ["bannerUrl", "banner_url", "bannerPicUrl"], "")
+    pin_url = _pick_val(basic_sources, ["pinUrl", "pin_url"], "")
 
     if not name and level is None and not avatar_id and not banner_id:
         return {}
@@ -123,8 +149,10 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
         "AccountLevel": str(level if level is not None else "0"),
         "AvatarId": avatar_id or 0,
         "BannerId": banner_id or 0,
+        "PinId": pin_id or 0,
         "AvatarUrl": str(avatar_url or ""),
         "BannerUrl": str(banner_url or ""),
+        "PinUrl": str(pin_url or ""),
     }
 
 
@@ -206,7 +234,7 @@ def process_banner_image(
 
     TARGET_HEIGHT = 400
 
-    # Avatar crop (clean fit, no over-zoom)
+    # Avatar crop
     zoom_size = int(TARGET_HEIGHT * AVATAR_ZOOM)
     avatar_img = avatar_img.resize((zoom_size, zoom_size), LANCZOS_FILTER)
 
@@ -222,17 +250,21 @@ def process_banner_image(
     avatar_img = avatar_img.crop((left, top, right, bottom))
     av_w, _ = avatar_img.size
 
-    # Banner crop (balanced framing, not over-zoomed)
+    # Banner crop
     b_w, b_h = banner_img.size
     if b_w > 50 and b_h > 50:
-        crop_left = int(b_w * BANNER_START_X)
-        crop_top = int(b_h * BANNER_START_Y)
-        crop_right = int(b_w * BANNER_END_X)
-        crop_bottom = int(b_h * BANNER_END_Y)
+        banner_img = banner_img.rotate(3, expand=True)
+        b_w, b_h = banner_img.size
+
+        crop_left = b_w * BANNER_START_X
+        crop_top = b_h * BANNER_START_Y
+        crop_right = b_w * BANNER_END_X
+        crop_bottom = b_h * BANNER_END_Y
         banner_img = banner_img.crop((crop_left, crop_top, crop_right, crop_bottom))
 
-    banner_img = banner_img.resize((BANNER_TARGET_W, TARGET_HEIGHT), LANCZOS_FILTER)
-    new_banner_w = BANNER_TARGET_W
+    b_w, b_h = banner_img.size
+    new_banner_w = max(600, int(TARGET_HEIGHT * (b_w / b_h) * 2) if b_h else 800)
+    banner_img = banner_img.resize((new_banner_w, TARGET_HEIGHT), LANCZOS_FILTER)
 
     final_w = av_w + new_banner_w
     combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (18, 22, 32, 255))
@@ -256,9 +288,9 @@ def process_banner_image(
             fnt = load_font(sz, bold=True)
         return fnt
 
-    max_text_w = max(200, new_banner_w - 110)
-    font_large = fit_font(name, 120, 62, max_text_w)
-    font_level = load_font(48, bold=True)
+    max_text_w = max(200, new_banner_w - 90)
+    font_large = fit_font(name, 125, 65, max_text_w)
+    font_level = load_font(50, bold=True)
 
     def safe_text(draw_obj, x, y, text, font, stroke=4):
         if not text:
@@ -271,11 +303,13 @@ def process_banner_image(
                     draw_obj.text((x + dx, y + dy), text, font=font, fill="black")
             draw_obj.text((x, y), text, font=font, fill="white")
 
-    # Vertically centered name on the banner
-    name_box = draw.textbbox((0, 0), name, font=font_large)
-    name_h = name_box[3] - name_box[1]
-    name_y = max(20, (TARGET_HEIGHT - name_h) // 2 - name_box[1])
-    safe_text(draw, av_w + 55, name_y, name, font_large, stroke=4)
+    # Name centered cleanly on banner (no guild)
+    try:
+        nb = draw.textbbox((0, 0), name, font=font_large)
+        name_y = max(40, (TARGET_HEIGHT - (nb[3] - nb[1])) // 2 - 20)
+    except Exception:
+        name_y = 115
+    safe_text(draw, av_w + 65, name_y, name, font_large, stroke=4)
 
     lvl_text = f"Lvl.{level}"
     bbox = draw.textbbox((0, 0), lvl_text, font=font_level)
@@ -283,11 +317,11 @@ def process_banner_image(
     h = bbox[3] - bbox[1]
 
     draw.rectangle(
-        [final_w - w - 56, TARGET_HEIGHT - h - 46, final_w, TARGET_HEIGHT],
+        [final_w - w - 60, TARGET_HEIGHT - h - 50, final_w, TARGET_HEIGHT],
         fill="black",
     )
     draw.text(
-        (final_w - w - 28, TARGET_HEIGHT - h - 38),
+        (final_w - w - 30, TARGET_HEIGHT - h - 40),
         lvl_text,
         font=font_level,
         fill="white",
@@ -299,14 +333,27 @@ def process_banner_image(
     return img_io
 
 
+def process_mini_image(pin_bytes: bytes) -> io.BytesIO:
+    pin_img = Image.open(io.BytesIO(pin_bytes)).convert("RGBA")
+    if pin_img.width < 200 or pin_img.height < 200:
+        pin_img = pin_img.resize((256, 256), LANCZOS_FILTER)
+    img_io = io.BytesIO()
+    pin_img.save(img_io, "PNG")
+    img_io.seek(0)
+    return img_io
+
+
 # ================= ROUTES =================
 @app.get("/")
 async def home():
     return {
         "status": "Banner API Running (OB56)",
         "info_api": INFO_API_URL,
-        "endpoint": "/banner?uid=UID",
-        "debug": "/debug?uid=UID",
+        "endpoints": {
+            "full_banner": "/banner?uid=UID",
+            "mini_banner": "/mini?uid=UID",
+            "debug": "/debug?uid=UID",
+        },
     }
 
 
@@ -316,6 +363,39 @@ async def debug_info(uid: str = Query(...), region: Optional[str] = Query(None))
         raw = await fetch_info(client, uid, region=region)
     parsed = _extract_player_data(raw)
     return {"parsed": parsed, "raw": raw}
+
+
+@app.get("/mini")
+async def get_mini_banner(uid: str = Query(...), region: Optional[str] = Query(None)):
+    uid_clean = str(uid or "").strip()
+    if not uid_clean or not uid_clean.isdigit():
+        raise HTTPException(status_code=400, detail="Valid numeric UID required")
+
+    async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}, timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
+        raw = await fetch_info(client, uid_clean, region=region)
+        banner_data = _extract_player_data(raw)
+        if not banner_data:
+            raise HTTPException(status_code=404, detail="Account not found")
+
+        pin_id = banner_data.get("PinId")
+        pin_url = banner_data.get("PinUrl", "")
+        if (not pin_id or str(pin_id) == "0") and not pin_url:
+            raise HTTPException(status_code=404, detail="No mini banner (Pin) equipped on this UID")
+
+        pin_bytes = await fetch_image_bytes(client, pin_id, pin_url)
+        if not pin_bytes:
+            raise HTTPException(status_code=404, detail="Mini banner image not found")
+
+    try:
+        img_io = await asyncio.to_thread(process_mini_image, pin_bytes)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Invalid mini banner image")
+
+    return Response(
+        content=img_io.getvalue(),
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 
 @app.get("/banner")
