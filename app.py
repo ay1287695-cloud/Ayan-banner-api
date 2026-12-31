@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import asyncio
 import base64
 from typing import Any, Dict, List, Optional
@@ -54,6 +55,11 @@ def load_font(size: int, bold: bool = False):
     return ImageFont.load_default()
 
 
+def _clean_render_text(t: Any) -> str:
+    s = re.sub(r"[\uE000-\uF8FF]", "", str(t or ""))
+    return s.strip()
+
+
 # ================= DATA EXTRACTION =================
 def _pick_val(sources: List[Dict[str, Any]], keys: List[str], default: Any = None):
     for src in sources:
@@ -70,6 +76,28 @@ def _pick_val(sources: List[Dict[str, Any]], keys: List[str], default: Any = Non
     return default
 
 
+def _deep_find_key(obj: Any, keys: List[str], depth: int = 0):
+    if depth > 5:
+        return None
+    if isinstance(obj, dict):
+        lower_map = {str(k).lower(): v for k, v in obj.items()}
+        for k in keys:
+            v = lower_map.get(k.lower())
+            if v not in (None, "", 0) and not isinstance(v, (dict, list)):
+                return v
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                res = _deep_find_key(v, keys, depth + 1)
+                if res not in (None, "", 0):
+                    return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = _deep_find_key(item, keys, depth + 1)
+            if res not in (None, "", 0):
+                return res
+    return None
+
+
 def _extract_player_data(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
@@ -82,7 +110,10 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
             break
 
     basic_keys = ("BasicInformation", "basicInfo", "basic_info", "AccountInfo", "accountInfo", "playerInfo", "info")
-    guild_keys = ("GuildInformation", "clanBasicInfo", "ClanInfo", "guildInfo", "guild_info", "clanInfo", "GuildInfo", "clan")
+    guild_keys = (
+        "GuildInformation", "clanBasicInfo", "clan_basic_info", "ClanBasicInfo",
+        "ClanInfo", "clanInfo", "clan_info", "guildInfo", "guild_info", "GuildInfo", "clan", "guild",
+    )
     profile_keys = ("profileInfo", "ProfileInfo", "socialInfo", "equipped", "EquippedItems")
 
     basic_sources: List[Dict[str, Any]] = []
@@ -100,17 +131,24 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     for k in guild_keys:
         if isinstance(payload.get(k), dict):
             guild_sources.append(payload[k])
-    guild_sources.append(payload)
+        elif isinstance(raw.get(k), dict):
+            guild_sources.append(raw[k])
 
     name = _pick_val(basic_sources, ["Name", "AccountName", "nickname", "nick", "playerName", "name"], "")
     level = _pick_val(basic_sources, ["Level", "AccountLevel", "level", "lvl"], None)
-    guild_name = _pick_val(guild_sources, ["GuildName", "clanName", "guildName", "clan_name", "guild_name", "name"], "")
-    if guild_name == name and "GuildName" not in str(guild_sources[0] if guild_sources else {}):
-        guild_name = ""
+    guild_name = _pick_val(guild_sources, ["GuildName", "ClanName", "clanName", "guildName", "clan_name", "guild_name", "name"], "")
+    if not guild_name:
+        guild_name = _deep_find_key(raw, ["GuildName", "ClanName", "clanName", "guildName", "clan_name", "guild_name"]) or ""
 
     avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
     banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
     pin_id = _pick_val(basic_sources, ["PinId", "pinId", "pin_id", "pin"], 0)
+
+    # Free Fire ID rule: 901... = Banner, 902... = Avatar (fixes swapped API fields)
+    av_s = str(avatar_id or "").strip()
+    bn_s = str(banner_id or "").strip()
+    if (av_s.startswith("901") and bn_s.startswith("902")) or (av_s.startswith("901") and not bn_s.startswith("901")) or (bn_s.startswith("902") and not av_s.startswith("902")):
+        avatar_id, banner_id = banner_id, avatar_id
 
     avatar_url = _pick_val(basic_sources, ["avatarUrl", "avatar_url", "headPicUrl"], "")
     banner_url = _pick_val(basic_sources, ["bannerUrl", "banner_url", "bannerPicUrl"], "")
@@ -120,9 +158,9 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
         return {}
 
     return {
-        "AccountName": str(name or "Unknown"),
+        "AccountName": _clean_render_text(name) or "Unknown",
         "AccountLevel": str(level if level is not None else "0"),
-        "GuildName": str(guild_name or ""),
+        "GuildName": _clean_render_text(guild_name),
         "AvatarId": avatar_id or 0,
         "BannerId": banner_id or 0,
         "PinId": pin_id or 0,
@@ -208,8 +246,8 @@ def process_banner_image(
     pin_img = bytes_to_image(pin_bytes)
 
     level = str(data.get("AccountLevel", "0"))
-    name = str(data.get("AccountName", "Unknown"))
-    guild = str(data.get("GuildName", ""))
+    name = _clean_render_text(data.get("AccountName", "Unknown")) or "Unknown"
+    guild = _clean_render_text(data.get("GuildName", ""))
 
     TARGET_HEIGHT = 400
 
