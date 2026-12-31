@@ -11,14 +11,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageDraw, ImageFont
 
 # ================= ADJUSTMENT SETTINGS =================
-AVATAR_ZOOM = 1.26
+AVATAR_ZOOM = 1.06
 AVATAR_SHIFT_Y = 0
 AVATAR_SHIFT_X = 0
 
-BANNER_START_X = 0.25
-BANNER_START_Y = 0.29
-BANNER_END_X = 0.81
-BANNER_END_Y = 0.65
+BANNER_START_X = 0.06
+BANNER_START_Y = 0.22
+BANNER_END_X = 0.94
+BANNER_END_Y = 0.78
+BANNER_TARGET_W = 1040
 # =======================================================
 
 INFO_API_URL = os.environ.get("INFO_API_URL", "https://ayan-ob55-info.vercel.app/info").strip()
@@ -56,8 +57,7 @@ def load_font(size: int, bold: bool = False):
 
 
 def _clean_render_text(t: Any) -> str:
-    s = re.sub(r"[\uE000-\uF8FF]", "", str(t or ""))
-    return s.strip()
+    return re.sub(r"[\uE000-\uF8FF]", "", str(t or "")).strip()
 
 
 # ================= DATA EXTRACTION =================
@@ -76,28 +76,6 @@ def _pick_val(sources: List[Dict[str, Any]], keys: List[str], default: Any = Non
     return default
 
 
-def _deep_find_key(obj: Any, keys: List[str], depth: int = 0):
-    if depth > 5:
-        return None
-    if isinstance(obj, dict):
-        lower_map = {str(k).lower(): v for k, v in obj.items()}
-        for k in keys:
-            v = lower_map.get(k.lower())
-            if v not in (None, "", 0) and not isinstance(v, (dict, list)):
-                return v
-        for v in obj.values():
-            if isinstance(v, (dict, list)):
-                res = _deep_find_key(v, keys, depth + 1)
-                if res not in (None, "", 0):
-                    return res
-    elif isinstance(obj, list):
-        for item in obj:
-            res = _deep_find_key(item, keys, depth + 1)
-            if res not in (None, "", 0):
-                return res
-    return None
-
-
 def _extract_player_data(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
@@ -110,10 +88,6 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
             break
 
     basic_keys = ("BasicInformation", "basicInfo", "basic_info", "AccountInfo", "accountInfo", "playerInfo", "info")
-    guild_keys = (
-        "GuildInformation", "clanBasicInfo", "clan_basic_info", "ClanBasicInfo",
-        "ClanInfo", "clanInfo", "clan_info", "guildInfo", "guild_info", "GuildInfo", "clan", "guild",
-    )
     profile_keys = ("profileInfo", "ProfileInfo", "socialInfo", "equipped", "EquippedItems")
 
     basic_sources: List[Dict[str, Any]] = []
@@ -127,24 +101,12 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     if payload is not raw:
         basic_sources.append(raw)
 
-    guild_sources: List[Dict[str, Any]] = []
-    for k in guild_keys:
-        if isinstance(payload.get(k), dict):
-            guild_sources.append(payload[k])
-        elif isinstance(raw.get(k), dict):
-            guild_sources.append(raw[k])
-
     name = _pick_val(basic_sources, ["Name", "AccountName", "nickname", "nick", "playerName", "name"], "")
     level = _pick_val(basic_sources, ["Level", "AccountLevel", "level", "lvl"], None)
-    guild_name = _pick_val(guild_sources, ["GuildName", "ClanName", "clanName", "guildName", "clan_name", "guild_name", "name"], "")
-    if not guild_name:
-        guild_name = _deep_find_key(raw, ["GuildName", "ClanName", "clanName", "guildName", "clan_name", "guild_name"]) or ""
-
     avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
     banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
-    pin_id = _pick_val(basic_sources, ["PinId", "pinId", "pin_id", "pin"], 0)
 
-    # Free Fire ID rule: 901... = Banner, 902... = Avatar (fixes swapped API fields)
+    # Free Fire ID rule: 901... = Banner, 902... = Avatar
     av_s = str(avatar_id or "").strip()
     bn_s = str(banner_id or "").strip()
     if (av_s.startswith("901") and bn_s.startswith("902")) or (av_s.startswith("901") and not bn_s.startswith("901")) or (bn_s.startswith("902") and not av_s.startswith("902")):
@@ -152,7 +114,6 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
 
     avatar_url = _pick_val(basic_sources, ["avatarUrl", "avatar_url", "headPicUrl"], "")
     banner_url = _pick_val(basic_sources, ["bannerUrl", "banner_url", "bannerPicUrl"], "")
-    pin_url = _pick_val(basic_sources, ["pinUrl", "pin_url"], "")
 
     if not name and level is None and not avatar_id and not banner_id:
         return {}
@@ -160,13 +121,10 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     return {
         "AccountName": _clean_render_text(name) or "Unknown",
         "AccountLevel": str(level if level is not None else "0"),
-        "GuildName": _clean_render_text(guild_name),
         "AvatarId": avatar_id or 0,
         "BannerId": banner_id or 0,
-        "PinId": pin_id or 0,
         "AvatarUrl": str(avatar_url or ""),
         "BannerUrl": str(banner_url or ""),
-        "PinUrl": str(pin_url or ""),
     }
 
 
@@ -239,19 +197,16 @@ def process_banner_image(
     data: Dict[str, Any],
     avatar_bytes: Optional[bytes],
     banner_bytes: Optional[bytes],
-    pin_bytes: Optional[bytes],
 ) -> io.BytesIO:
     avatar_img = bytes_to_image(avatar_bytes)
     banner_img = bytes_to_image(banner_bytes)
-    pin_img = bytes_to_image(pin_bytes)
 
     level = str(data.get("AccountLevel", "0"))
     name = _clean_render_text(data.get("AccountName", "Unknown")) or "Unknown"
-    guild = _clean_render_text(data.get("GuildName", ""))
 
     TARGET_HEIGHT = 400
 
-    # Avatar crop
+    # Avatar crop (clean fit, no over-zoom)
     zoom_size = int(TARGET_HEIGHT * AVATAR_ZOOM)
     avatar_img = avatar_img.resize((zoom_size, zoom_size), LANCZOS_FILTER)
 
@@ -267,21 +222,17 @@ def process_banner_image(
     avatar_img = avatar_img.crop((left, top, right, bottom))
     av_w, _ = avatar_img.size
 
-    # Banner crop
+    # Banner crop (balanced framing, not over-zoomed)
     b_w, b_h = banner_img.size
     if b_w > 50 and b_h > 50:
-        banner_img = banner_img.rotate(3, expand=True)
-        b_w, b_h = banner_img.size
-
-        crop_left = b_w * BANNER_START_X
-        crop_top = b_h * BANNER_START_Y
-        crop_right = b_w * BANNER_END_X
-        crop_bottom = b_h * BANNER_END_Y
+        crop_left = int(b_w * BANNER_START_X)
+        crop_top = int(b_h * BANNER_START_Y)
+        crop_right = int(b_w * BANNER_END_X)
+        crop_bottom = int(b_h * BANNER_END_Y)
         banner_img = banner_img.crop((crop_left, crop_top, crop_right, crop_bottom))
 
-    b_w, b_h = banner_img.size
-    new_banner_w = max(600, int(TARGET_HEIGHT * (b_w / b_h) * 2) if b_h else 800)
-    banner_img = banner_img.resize((new_banner_w, TARGET_HEIGHT), LANCZOS_FILTER)
+    banner_img = banner_img.resize((BANNER_TARGET_W, TARGET_HEIGHT), LANCZOS_FILTER)
+    new_banner_w = BANNER_TARGET_W
 
     final_w = av_w + new_banner_w
     combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (18, 22, 32, 255))
@@ -305,12 +256,11 @@ def process_banner_image(
             fnt = load_font(sz, bold=True)
         return fnt
 
-    max_text_w = max(200, new_banner_w - 90)
-    font_large = fit_font(name, 125, 65, max_text_w)
-    font_small = fit_font(guild, 95, 55, max_text_w)
-    font_level = load_font(50, bold=True)
+    max_text_w = max(200, new_banner_w - 110)
+    font_large = fit_font(name, 120, 62, max_text_w)
+    font_level = load_font(48, bold=True)
 
-    def safe_text(draw_obj, x, y, text, font, stroke=3):
+    def safe_text(draw_obj, x, y, text, font, stroke=4):
         if not text:
             return
         try:
@@ -321,13 +271,11 @@ def process_banner_image(
                     draw_obj.text((x + dx, y + dy), text, font=font, fill="black")
             draw_obj.text((x, y), text, font=font, fill="white")
 
-    safe_text(draw, av_w + 65, 40, name, font_large, stroke=4)
-    safe_text(draw, av_w + 65, 220, guild, font_small, stroke=3)
-
-    # Pin
-    if pin_bytes and pin_img.size != (100, 100):
-        pin_img = pin_img.resize((130, 130), LANCZOS_FILTER)
-        combined.paste(pin_img, (0, TARGET_HEIGHT - 130), pin_img)
+    # Vertically centered name on the banner
+    name_box = draw.textbbox((0, 0), name, font=font_large)
+    name_h = name_box[3] - name_box[1]
+    name_y = max(20, (TARGET_HEIGHT - name_h) // 2 - name_box[1])
+    safe_text(draw, av_w + 55, name_y, name, font_large, stroke=4)
 
     lvl_text = f"Lvl.{level}"
     bbox = draw.textbbox((0, 0), lvl_text, font=font_level)
@@ -335,11 +283,11 @@ def process_banner_image(
     h = bbox[3] - bbox[1]
 
     draw.rectangle(
-        [final_w - w - 60, TARGET_HEIGHT - h - 50, final_w, TARGET_HEIGHT],
+        [final_w - w - 56, TARGET_HEIGHT - h - 46, final_w, TARGET_HEIGHT],
         fill="black",
     )
     draw.text(
-        (final_w - w - 30, TARGET_HEIGHT - h - 40),
+        (final_w - w - 28, TARGET_HEIGHT - h - 38),
         lvl_text,
         font=font_level,
         fill="white",
@@ -383,13 +331,12 @@ async def get_banner(uid: str = Query(...), region: Optional[str] = Query(None))
         if not banner_data:
             raise HTTPException(status_code=404, detail="Account not found in Info API response")
 
-        avatar, banner, pin = await asyncio.gather(
+        avatar, banner = await asyncio.gather(
             fetch_image_bytes(client, banner_data.get("AvatarId"), banner_data.get("AvatarUrl", "")),
             fetch_image_bytes(client, banner_data.get("BannerId"), banner_data.get("BannerUrl", "")),
-            fetch_image_bytes(client, banner_data.get("PinId"), banner_data.get("PinUrl", "")),
         )
 
-    img_io = await asyncio.to_thread(process_banner_image, banner_data, avatar, banner, pin)
+    img_io = await asyncio.to_thread(process_banner_image, banner_data, avatar, banner)
 
     return Response(
         content=img_io.getvalue(),
