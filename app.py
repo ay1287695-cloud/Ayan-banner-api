@@ -19,7 +19,28 @@ BANNER_START_X = 0.25
 BANNER_START_Y = 0.29
 BANNER_END_X = 0.81
 BANNER_END_Y = 0.65
+
+# Prime 8 Mini Avatar positioning (500x500 canvas)
+PRIME8_CANVAS = 500
+PRIME8_AV_SIZE = 396
+PRIME8_AV_X = 52
+PRIME8_AV_Y = 56
+PRIME8_BADGE_WIDTH = 148
+PRIME8_BADGE_X = 336
+PRIME8_BADGE_Y = 20
 # =======================================================
+
+# Exact Prime Level total points thresholds
+PRIME_THRESHOLDS = [
+    (8, 200000),
+    (7, 120000),
+    (6, 60000),
+    (5, 30000),
+    (4, 10000),
+    (3, 3000),
+    (2, 1000),
+    (1, 100),
+]
 
 INFO_API_URL = os.environ.get("INFO_API_URL", "https://ayan-ob55-info.vercel.app/info").strip()
 
@@ -27,13 +48,17 @@ BASE64 = "aHR0cHM6Ly9jZG4uanNkZWxpdnIubmV0L2doL1NoYWhHQ3JlYXRvci9pY29uQG1haW4vUE
 ICON_CDN_URL = base64.b64decode(BASE64).decode("utf-8")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FRAMES_DIR = os.path.join(BASE_DIR, "frames")
+PRIME8_FRAME_PATH = os.path.join(FRAMES_DIR, "prime8_frame.png")
+PRIME8_BADGE_PATH = os.path.join(FRAMES_DIR, "prime8_badge.png")
+
 FONT_BOLD_PATH = os.path.join(BASE_DIR, "arial_unicode_bold.otf")
 FONT_REGULAR_PATH = os.path.join(BASE_DIR, "NotoSansCherokee.ttf")
 
 HTTP_TIMEOUT = httpx.Timeout(connect=6.0, read=15.0, write=10.0, pool=10.0)
 LANCZOS_FILTER = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 
-app = FastAPI(title="Ayan Banner API (OB56)")
+app = FastAPI(title="Ayan Banner API (OB56 + Prime 8)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,7 +68,7 @@ app.add_middleware(
 )
 
 
-# ================= FONT LOADER =================
+# ================= FONT & TEXT HELPERS =================
 def load_font(size: int, bold: bool = False):
     candidates = [FONT_BOLD_PATH, FONT_REGULAR_PATH] if bold else [FONT_REGULAR_PATH, FONT_BOLD_PATH]
     for path in candidates:
@@ -58,6 +83,26 @@ def load_font(size: int, bold: bool = False):
 def _clean_render_text(t: Any) -> str:
     s = re.sub(r"[\uE000-\uF8FF]", "", str(t or ""))
     return s.strip()
+
+
+def _to_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return val
+    s = re.sub(r"[^\d]", "", str(val))
+    return int(s) if s else 0
+
+
+def _calc_prime_level(prime_level_raw: int, prime_points: int) -> int:
+    pts_lvl = 0
+    if prime_points > 0:
+        for lvl, req in PRIME_THRESHOLDS:
+            if prime_points >= req:
+                pts_lvl = lvl
+                break
+    raw_lvl = prime_level_raw if (1 <= prime_level_raw <= 8) else 0
+    return max(pts_lvl, raw_lvl)
 
 
 # ================= DATA EXTRACTION =================
@@ -106,6 +151,23 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
     banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
 
+    # Extract Prime Level & Prime Points from prime_info / primeInfo
+    prime_level_raw = 0
+    prime_points = 0
+    for p_key in ("prime_info", "primeInfo", "PrimeInfo"):
+        p_obj = payload.get(p_key) or raw.get(p_key)
+        if isinstance(p_obj, dict):
+            prime_level_raw = _to_int(_pick_val([p_obj], ["prime_level", "primeLevel", "level", "prime"], 0))
+            prime_points = _to_int(_pick_val([p_obj], ["prime_points", "primePoints", "points", "point"], 0))
+            break
+    if not prime_level_raw:
+        prime_level_raw = _to_int(_pick_val(basic_sources, ["prime_level", "primeLevel", "prime"], 0))
+    if not prime_points:
+        prime_points = _to_int(_pick_val(basic_sources, ["prime_points", "primePoints"], 0))
+
+    prime_level = _calc_prime_level(prime_level_raw, prime_points)
+    is_prime8 = bool(prime_level >= 8 or prime_points >= 200000)
+
     # Free Fire ID rule: 901... = Banner, 902... = Avatar
     av_s = str(avatar_id or "").strip()
     bn_s = str(banner_id or "").strip()
@@ -121,6 +183,9 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     return {
         "AccountName": _clean_render_text(name) or "Unknown",
         "AccountLevel": str(level if level is not None else "0"),
+        "PrimeLevel": prime_level,
+        "PrimePoints": prime_points,
+        "IsPrime8": is_prime8,
         "AvatarId": avatar_id or 0,
         "BannerId": banner_id or 0,
         "AvatarUrl": str(avatar_url or ""),
@@ -132,7 +197,9 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
 async def fetch_info(client: httpx.AsyncClient, uid: str, region: Optional[str] = None, retries: int = 3) -> Dict[str, Any]:
     params: Dict[str, str] = {"uid": str(uid).strip()}
     if region:
-        params["region"] = str(region).strip().upper()
+        r_clean = str(region).strip().upper()
+        params["region"] = r_clean
+        params["server"] = r_clean
 
     last_err = "Unknown error"
     for attempt in range(1, retries + 1):
@@ -223,7 +290,6 @@ def process_banner_image(
     level = str(data.get("AccountLevel", "0"))
     name = _clean_render_text(data.get("AccountName", "Unknown")) or "Unknown"
 
-    # Banner crop
     b_w, b_h = banner_img.size
     if b_w > 50 and b_h > 50:
         banner_img = banner_img.rotate(3, expand=True)
@@ -300,10 +366,39 @@ def process_banner_image(
     return img_io
 
 
-def process_mini_image(avatar_bytes: bytes) -> io.BytesIO:
-    avatar_img = _crop_avatar_square(avatar_bytes, 400)
+def process_mini_image(avatar_bytes: bytes, is_prime8: bool = False) -> io.BytesIO:
+    # Prime 1-7 বা Prime না থাকলে নরমাল 400x400 Avatar
+    if not is_prime8 or not os.path.exists(PRIME8_FRAME_PATH):
+        avatar_img = _crop_avatar_square(avatar_bytes, 400)
+        img_io = io.BytesIO()
+        avatar_img.save(img_io, "PNG")
+        img_io.seek(0)
+        return img_io
+
+    # Prime 8: Real frame + Real "8" badge overlay on transparent 500x500 canvas
+    S = PRIME8_CANVAS
+    canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+
+    av = _crop_avatar_square(avatar_bytes, PRIME8_AV_SIZE)
+    canvas.paste(av, (PRIME8_AV_X, PRIME8_AV_Y), av)
+
+    frame_img = Image.open(PRIME8_FRAME_PATH).convert("RGBA").resize((S, S), LANCZOS_FILTER)
+    canvas = Image.alpha_composite(canvas, frame_img)
+
+    if os.path.exists(PRIME8_BADGE_PATH):
+        badge_img = Image.open(PRIME8_BADGE_PATH).convert("RGBA")
+        alpha_bbox = badge_img.getchannel("A").getbbox()
+        if alpha_bbox:
+            badge_img = badge_img.crop(alpha_bbox)
+        bw = PRIME8_BADGE_WIDTH
+        bh = max(1, int(bw * (badge_img.height / badge_img.width)))
+        badge_img = badge_img.resize((bw, bh), LANCZOS_FILTER)
+        badge_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        badge_layer.paste(badge_img, (PRIME8_BADGE_X, PRIME8_BADGE_Y), badge_img)
+        canvas = Image.alpha_composite(canvas, badge_layer)
+
     img_io = io.BytesIO()
-    avatar_img.save(img_io, "PNG")
+    canvas.save(img_io, "PNG")
     img_io.seek(0)
     return img_io
 
@@ -312,8 +407,12 @@ def process_mini_image(avatar_bytes: bytes) -> io.BytesIO:
 @app.get("/")
 async def home():
     return {
-        "status": "Banner API Running (OB56)",
+        "status": "Banner API Running (OB56 + Prime 8)",
         "info_api": INFO_API_URL,
+        "prime8_assets": {
+            "frame": os.path.exists(PRIME8_FRAME_PATH),
+            "badge": os.path.exists(PRIME8_BADGE_PATH),
+        },
         "endpoints": {
             "full_banner": "/banner?uid=UID",
             "mini_avatar": "/mini?uid=UID",
@@ -327,7 +426,14 @@ async def debug_info(uid: str = Query(...), region: Optional[str] = Query(None))
     async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}, timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
         raw = await fetch_info(client, uid, region=region)
     parsed = _extract_player_data(raw)
-    return {"parsed": parsed, "raw": raw}
+    return {
+        "parsed": parsed,
+        "prime8_assets": {
+            "frame": os.path.exists(PRIME8_FRAME_PATH),
+            "badge": os.path.exists(PRIME8_BADGE_PATH),
+        },
+        "raw": raw,
+    }
 
 
 @app.get("/mini")
@@ -347,7 +453,7 @@ async def get_mini_banner(uid: str = Query(...), region: Optional[str] = Query(N
             raise HTTPException(status_code=404, detail="Avatar image not found")
 
     try:
-        img_io = await asyncio.to_thread(process_mini_image, avatar_bytes)
+        img_io = await asyncio.to_thread(process_mini_image, avatar_bytes, bool(banner_data.get("IsPrime8")))
     except Exception:
         raise HTTPException(status_code=500, detail="Invalid avatar image")
 
