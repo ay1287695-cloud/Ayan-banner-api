@@ -29,9 +29,10 @@ PRIME8_BADGE_WIDTH = 148
 PRIME8_BADGE_X = 336
 PRIME8_BADGE_Y = 20
 
-# Prime 8 Banner-এ পেছনের ব্যানারটিকে মিনি ব্যানারের ওপরের সাইজের সমান করার সেটিংস
+# Prime 8 Banner Alignment (মিনি ব্যানারের ওপরের লেভেলে ব্যানার মেলানোর মাপ)
 PRIME8_BANNER_OFFSET_Y = 38    # ব্যানার ওপর থেকে নামবে (মিনি ব্যানারের ওপরের সমান হবে)
-PRIME8_BANNER_HEIGHT = 330      # ব্যানারের উচ্চতা (মিনি ব্যানারের সমান)
+PRIME8_BANNER_HEIGHT = 330      # ব্যানারের উচ্চতা
+PRIME8_NAME_FONT_SIZE = 88      # Prime 8-এর জন্য মার্জিত ছোট নাম সাইজ
 # =======================================================
 
 # Exact Prime Level total points thresholds
@@ -316,7 +317,7 @@ def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500
             return canvas.resize((canvas_size, canvas_size), LANCZOS_FILTER)
         return canvas
 
-    # /banner রিকোয়েস্টে আসল দৃশ্যমান ফ্রেম স্কেল হবে (১ পিক্সেলও কাটবে না)
+    # /banner রিকোয়েস্টে দৃশ্যমান অংশ পুরোপুরি স্কেল হবে (কোনো প্রান্ত কাটা পড়বে না)
     bbox = canvas.getchannel("A").getbbox()
     if bbox:
         pad = 2
@@ -366,7 +367,6 @@ def process_banner_image(
         avatar_img = _compose_prime8_avatar(avatar_bytes, TARGET_HEIGHT, for_banner=True)
         av_w, _ = avatar_img.size
 
-        # ব্যানারটি ওপর দিয়ে মিনি ব্যানারের ওপরের সাইজের সমান হবে
         banner_offset_y = PRIME8_BANNER_OFFSET_Y
         banner_h = PRIME8_BANNER_HEIGHT
         new_banner_w = max(600, int(banner_h * (b_w / b_h) * 2) if b_h else 800)
@@ -376,15 +376,18 @@ def process_banner_image(
         banner_paste_x = max(0, av_w - banner_overlap)
         final_w = banner_paste_x + new_banner_w
 
-        combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (0, 0, 0, 0))
+        # ✅ ব্যাকগ্রাউন্ড পিওর ব্ল্যাক করা হলো (যাতে ব্রাউজারে কোনো সাদা দাগ না থাকে)
+        combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (0, 0, 0, 255))
 
-        # ১. ব্যানার ওপরের সমান করে পেস্ট হবে
+        # ১. ব্যানার পেস্ট
         combined.paste(banner_img, (banner_paste_x, banner_offset_y))
-        # ২. ফ্রেমসহ সম্পূর্ণ মিনি ব্যানার ব্যানারের ওপরে বসবে
+        # ২. ফ্রেমসহ সম্পূর্ণ মিনি ব্যানার উপরে পেস্ট
         combined.paste(avatar_img, (0, 0), avatar_img)
 
         text_x = banner_paste_x + 65
-        name_y = banner_offset_y + 35
+        # নাম ছোট সাইজে ব্যানারের ঠিক মাঝ বরাবর অ্যাডজাস্ট
+        name_font_size = PRIME8_NAME_FONT_SIZE
+        name_y = banner_offset_y + max(20, (banner_h - 75) // 2)
         lvl_box_y = banner_offset_y + banner_h
     else:
         new_banner_w = max(600, int(TARGET_HEIGHT * (b_w / b_h) * 2) if b_h else 800)
@@ -393,11 +396,12 @@ def process_banner_image(
         avatar_img = _crop_avatar_square(avatar_bytes, TARGET_HEIGHT)
         av_w, _ = avatar_img.size
         final_w = av_w + new_banner_w
-        combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (18, 22, 32, 255))
+        combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (0, 0, 0, 255))
         combined.paste(avatar_img, (0, 0), avatar_img)
         combined.paste(banner_img, (av_w, 0), banner_img)
 
         text_x = av_w + 65
+        name_font_size = 105
         name_y = 40
         lvl_box_y = TARGET_HEIGHT
 
@@ -413,12 +417,12 @@ def process_banner_image(
                     break
             except Exception:
                 break
-            sz -= 8
+            sz -= 6
             fnt = load_font(sz, bold=True)
         return fnt
 
     max_text_w = max(200, new_banner_w - 90)
-    font_large = fit_font(name, 125, 65, max_text_w)
+    font_large = fit_font(name, name_font_size, 45, max_text_w)
     font_level = load_font(50, bold=True)
 
     def safe_text(draw_obj, x, y, text, font, stroke=4):
