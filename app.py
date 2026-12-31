@@ -20,16 +20,14 @@ BANNER_START_Y = 0.29
 BANNER_END_X = 0.81
 BANNER_END_Y = 0.65
 
-# Prime 8 Avatar positioning & Zoom (Adjust here anytime!)
+# Prime 8 Base Canvas & Asset Alignment
 PRIME8_CANVAS = 500
-PRIME8_ZOOM = 1.14          # Prime 8 ফ্রেম জুম (ওপর-নিচে ৪০০px সমান ফিট করার জন্য)
-PRIME8_AVATAR_ZOOM = 1.05   # ফ্রেমের ভেতরের মুখের জুম
 PRIME8_AV_SIZE = 396
 PRIME8_AV_X = 52
 PRIME8_AV_Y = 56
-PRIME8_BADGE_WIDTH = 152
-PRIME8_BADGE_X = 334
-PRIME8_BADGE_Y = 18
+PRIME8_BADGE_WIDTH = 148
+PRIME8_BADGE_X = 336
+PRIME8_BADGE_Y = 20
 # =======================================================
 
 # Exact Prime Level total points thresholds
@@ -282,21 +280,20 @@ def _crop_avatar_square(avatar_bytes: Optional[bytes], target_height: int = 400)
     return avatar_img.crop((left, top, right, bottom))
 
 
-def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500, apply_zoom: bool = True) -> Image.Image:
+def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500, for_banner: bool = False) -> Image.Image:
     S = PRIME8_CANVAS
     canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 
-    # Avatar inside frame
-    av_size = int(PRIME8_AV_SIZE * PRIME8_AVATAR_ZOOM)
-    av_x = PRIME8_AV_X - int((av_size - PRIME8_AV_SIZE) / 2)
-    av_y = PRIME8_AV_Y - int((av_size - PRIME8_AV_SIZE) / 2)
-    av = _crop_avatar_square(avatar_bytes, av_size)
-    canvas.paste(av, (av_x, av_y), av)
+    # 1. Avatar inside frame
+    av = _crop_avatar_square(avatar_bytes, PRIME8_AV_SIZE)
+    canvas.paste(av, (PRIME8_AV_X, PRIME8_AV_Y), av)
 
+    # 2. Frame overlay
     if os.path.exists(PRIME8_FRAME_PATH):
         frame_img = Image.open(PRIME8_FRAME_PATH).convert("RGBA").resize((S, S), LANCZOS_FILTER)
         canvas = Image.alpha_composite(canvas, frame_img)
 
+    # 3. Badge overlay
     if os.path.exists(PRIME8_BADGE_PATH):
         badge_img = Image.open(PRIME8_BADGE_PATH).convert("RGBA")
         alpha_bbox = badge_img.getchannel("A").getbbox()
@@ -309,16 +306,30 @@ def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500
         badge_layer.paste(badge_img, (PRIME8_BADGE_X, PRIME8_BADGE_Y), badge_img)
         canvas = Image.alpha_composite(canvas, badge_layer)
 
-    # Prime 8 zoom to fill top-bottom flush with banner
-    if apply_zoom and PRIME8_ZOOM > 1.0:
-        scaled_size = int(canvas_size * PRIME8_ZOOM)
-        scaled_img = canvas.resize((scaled_size, scaled_size), LANCZOS_FILTER)
-        diff = (scaled_size - canvas_size) // 2
-        canvas = scaled_img.crop((diff, diff, diff + canvas_size, diff + canvas_size))
-    else:
-        canvas = canvas.resize((canvas_size, canvas_size), LANCZOS_FILTER)
+    # /mini রিকোয়েস্ট হলে একদম অরিজিনাল আন-ক্রপড ফ্রেম রিটার্ন করবে
+    if not for_banner:
+        if canvas_size != S:
+            return canvas.resize((canvas_size, canvas_size), LANCZOS_FILTER)
+        return canvas
 
-    return canvas
+    # /banner রিকোয়েস্ট হলে: চারপাশের অপ্রয়োজনীয় ট্রান্সপারেন্ট অংশ কেটে ৪০০px উচ্চতায় ফিট করবে (যাতে ১ পিক্সেলও ফ্রেম না কাটে!)
+    bbox = canvas.getchannel("A").getbbox()
+    if bbox:
+        pad = 2
+        b_left = max(0, bbox[0] - pad)
+        b_top = max(0, bbox[1] - pad)
+        b_right = min(S, bbox[2] + pad)
+        b_bottom = min(S, bbox[3] + pad)
+        trimmed = canvas.crop((b_left, b_top, b_right, b_bottom))
+    else:
+        trimmed = canvas
+
+    t_w, t_h = trimmed.size
+    scale = canvas_size / float(t_h) if t_h else 1.0
+    out_w = max(1, int(t_w * scale))
+    out_h = canvas_size
+
+    return trimmed.resize((out_w, out_h), LANCZOS_FILTER)
 
 
 # ================= IMAGE PROCESS =================
@@ -329,11 +340,6 @@ def process_banner_image(
 ) -> io.BytesIO:
     TARGET_HEIGHT = 400
     is_prime8 = bool(data.get("IsPrime8"))
-    if is_prime8 and os.path.exists(PRIME8_FRAME_PATH):
-        avatar_img = _compose_prime8_avatar(avatar_bytes, TARGET_HEIGHT, apply_zoom=True)
-    else:
-        avatar_img = _crop_avatar_square(avatar_bytes, TARGET_HEIGHT)
-    av_w, _ = avatar_img.size
 
     banner_img = bytes_to_image(banner_bytes)
     level = str(data.get("AccountLevel", "0"))
@@ -354,11 +360,28 @@ def process_banner_image(
     new_banner_w = max(600, int(TARGET_HEIGHT * (b_w / b_h) * 2) if b_h else 800)
     banner_img = banner_img.resize((new_banner_w, TARGET_HEIGHT), LANCZOS_FILTER)
 
-    final_w = av_w + new_banner_w
-    combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (18, 22, 32, 255))
+    if is_prime8 and os.path.exists(PRIME8_FRAME_PATH):
+        avatar_img = _compose_prime8_avatar(avatar_bytes, TARGET_HEIGHT, for_banner=True)
+        av_w, _ = avatar_img.size
+        # ব্যানার ফ্রেমের নিচে কিছুটা ঢুকে থাকবে যাতে ফ্রেমের ডান পাশের ক্রিস্টাল ব্যানারের ওপরে ভাসে
+        banner_overlap = 35
+        banner_paste_x = max(0, av_w - banner_overlap)
+        final_w = banner_paste_x + new_banner_w
+        combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (18, 22, 32, 255))
 
-    combined.paste(avatar_img, (0, 0), avatar_img)
-    combined.paste(banner_img, (av_w, 0), banner_img)
+        # ১. ব্যানার আগে পেস্ট হবে
+        combined.paste(banner_img, (banner_paste_x, 0))
+        # ২. ফ্রেমসহ সম্পূর্ণ অ্যাভাটার ব্যানারের ওপর পেস্ট হবে (ফ্রেম আর ঢাকবে না!)
+        combined.paste(avatar_img, (0, 0), avatar_img)
+        text_x = banner_paste_x + 65
+    else:
+        avatar_img = _crop_avatar_square(avatar_bytes, TARGET_HEIGHT)
+        av_w, _ = avatar_img.size
+        final_w = av_w + new_banner_w
+        combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (18, 22, 32, 255))
+        combined.paste(avatar_img, (0, 0), avatar_img)
+        combined.paste(banner_img, (av_w, 0), banner_img)
+        text_x = av_w + 65
 
     draw = ImageDraw.Draw(combined)
 
@@ -391,7 +414,7 @@ def process_banner_image(
                     draw_obj.text((x + dx, y + dy), text, font=font, fill="black")
             draw_obj.text((x, y), text, font=font, fill="white")
 
-    safe_text(draw, av_w + 65, 40, name, font_large, stroke=4)
+    safe_text(draw, text_x, 40, name, font_large, stroke=4)
 
     lvl_text = f"Lvl.{level}"
     bbox = draw.textbbox((0, 0), lvl_text, font=font_level)
@@ -416,8 +439,9 @@ def process_banner_image(
 
 
 def process_mini_image(avatar_bytes: bytes, is_prime8: bool = False) -> io.BytesIO:
+    # /mini রিকোয়েস্টে জুম নেই—আগের মতোই অরিজিনাল ক্যানভাস থাকবে
     if is_prime8 and os.path.exists(PRIME8_FRAME_PATH):
-        out_img = _compose_prime8_avatar(avatar_bytes, PRIME8_CANVAS, apply_zoom=True)
+        out_img = _compose_prime8_avatar(avatar_bytes, PRIME8_CANVAS, for_banner=False)
     else:
         out_img = _crop_avatar_square(avatar_bytes, 400)
     img_io = io.BytesIO()
