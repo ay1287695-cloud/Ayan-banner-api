@@ -20,17 +20,19 @@ BANNER_START_Y = 0.29
 BANNER_END_X = 0.81
 BANNER_END_Y = 0.65
 
-# Prime 8 Avatar positioning (scales cleanly for both /mini 500x500 & /banner 400x400)
+# Prime 8 Avatar positioning & Zoom (Adjust here anytime!)
 PRIME8_CANVAS = 500
+PRIME8_ZOOM = 1.14          # Prime 8 ফ্রেম জুম (ওপর-নিচে ৪০০px সমান ফিট করার জন্য)
+PRIME8_AVATAR_ZOOM = 1.05   # ফ্রেমের ভেতরের মুখের জুম
 PRIME8_AV_SIZE = 396
 PRIME8_AV_X = 52
 PRIME8_AV_Y = 56
-PRIME8_BADGE_WIDTH = 148
-PRIME8_BADGE_X = 336
-PRIME8_BADGE_Y = 20
+PRIME8_BADGE_WIDTH = 152
+PRIME8_BADGE_X = 334
+PRIME8_BADGE_Y = 18
 # =======================================================
 
-# Exact Prime Level total points thresholds (fallback if field 76 is absent)
+# Exact Prime Level total points thresholds
 PRIME_THRESHOLDS = [
     (8, 200000),
     (7, 120000),
@@ -151,7 +153,7 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
     banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
 
-    # Extract REAL Prime Level from raw_all_fields["1"]["76"]["2"] (verified OB56!)
+    # Extract REAL Prime Level from raw_all_fields["1"]["76"]["2"]
     prime_level_raw = 0
     prime_points = 0
     raw_tree = raw.get("raw_all_fields") if isinstance(raw.get("raw_all_fields"), dict) else {}
@@ -280,19 +282,19 @@ def _crop_avatar_square(avatar_bytes: Optional[bytes], target_height: int = 400)
     return avatar_img.crop((left, top, right, bottom))
 
 
-def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500) -> Image.Image:
-    canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500, apply_zoom: bool = True) -> Image.Image:
+    S = PRIME8_CANVAS
+    canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 
-    scale = canvas_size / PRIME8_CANVAS
-    av_size = int(PRIME8_AV_SIZE * scale)
-    av_x = int(PRIME8_AV_X * scale)
-    av_y = int(PRIME8_AV_Y * scale)
-
+    # Avatar inside frame
+    av_size = int(PRIME8_AV_SIZE * PRIME8_AVATAR_ZOOM)
+    av_x = PRIME8_AV_X - int((av_size - PRIME8_AV_SIZE) / 2)
+    av_y = PRIME8_AV_Y - int((av_size - PRIME8_AV_SIZE) / 2)
     av = _crop_avatar_square(avatar_bytes, av_size)
     canvas.paste(av, (av_x, av_y), av)
 
     if os.path.exists(PRIME8_FRAME_PATH):
-        frame_img = Image.open(PRIME8_FRAME_PATH).convert("RGBA").resize((canvas_size, canvas_size), LANCZOS_FILTER)
+        frame_img = Image.open(PRIME8_FRAME_PATH).convert("RGBA").resize((S, S), LANCZOS_FILTER)
         canvas = Image.alpha_composite(canvas, frame_img)
 
     if os.path.exists(PRIME8_BADGE_PATH):
@@ -300,14 +302,21 @@ def _compose_prime8_avatar(avatar_bytes: Optional[bytes], canvas_size: int = 500
         alpha_bbox = badge_img.getchannel("A").getbbox()
         if alpha_bbox:
             badge_img = badge_img.crop(alpha_bbox)
-        bw = int(PRIME8_BADGE_WIDTH * scale)
+        bw = PRIME8_BADGE_WIDTH
         bh = max(1, int(bw * (badge_img.height / badge_img.width)))
-        bx = int(PRIME8_BADGE_X * scale)
-        by = int(PRIME8_BADGE_Y * scale)
         badge_img = badge_img.resize((bw, bh), LANCZOS_FILTER)
-        badge_layer = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
-        badge_layer.paste(badge_img, (bx, by), badge_img)
+        badge_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        badge_layer.paste(badge_img, (PRIME8_BADGE_X, PRIME8_BADGE_Y), badge_img)
         canvas = Image.alpha_composite(canvas, badge_layer)
+
+    # Prime 8 zoom to fill top-bottom flush with banner
+    if apply_zoom and PRIME8_ZOOM > 1.0:
+        scaled_size = int(canvas_size * PRIME8_ZOOM)
+        scaled_img = canvas.resize((scaled_size, scaled_size), LANCZOS_FILTER)
+        diff = (scaled_size - canvas_size) // 2
+        canvas = scaled_img.crop((diff, diff, diff + canvas_size, diff + canvas_size))
+    else:
+        canvas = canvas.resize((canvas_size, canvas_size), LANCZOS_FILTER)
 
     return canvas
 
@@ -321,7 +330,7 @@ def process_banner_image(
     TARGET_HEIGHT = 400
     is_prime8 = bool(data.get("IsPrime8"))
     if is_prime8 and os.path.exists(PRIME8_FRAME_PATH):
-        avatar_img = _compose_prime8_avatar(avatar_bytes, TARGET_HEIGHT)
+        avatar_img = _compose_prime8_avatar(avatar_bytes, TARGET_HEIGHT, apply_zoom=True)
     else:
         avatar_img = _crop_avatar_square(avatar_bytes, TARGET_HEIGHT)
     av_w, _ = avatar_img.size
@@ -408,7 +417,7 @@ def process_banner_image(
 
 def process_mini_image(avatar_bytes: bytes, is_prime8: bool = False) -> io.BytesIO:
     if is_prime8 and os.path.exists(PRIME8_FRAME_PATH):
-        out_img = _compose_prime8_avatar(avatar_bytes, PRIME8_CANVAS)
+        out_img = _compose_prime8_avatar(avatar_bytes, PRIME8_CANVAS, apply_zoom=True)
     else:
         out_img = _crop_avatar_square(avatar_bytes, 400)
     img_io = io.BytesIO()
