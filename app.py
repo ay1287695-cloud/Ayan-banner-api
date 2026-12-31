@@ -2,11 +2,10 @@ import io
 import os
 import asyncio
 import base64
-import httpx
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, Response, HTTPException
+import httpx
+from fastapi import FastAPI, Response, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageDraw, ImageFont
 
@@ -21,45 +20,19 @@ BANNER_END_X = 0.81
 BANNER_END_Y = 0.65
 # =======================================================
 
-# Your Info API
-INFO_API_URL = "https://fhh-info.vercel.app/info"
+INFO_API_URL = os.environ.get("INFO_API_URL", "https://ayan-ob55-info.vercel.app/info").strip()
 
 BASE64 = "aHR0cHM6Ly9jZG4uanNkZWxpdnIubmV0L2doL1NoYWhHQ3JlYXRvci9pY29uQG1haW4vUE5H"
-info_URL = base64.b64decode(BASE64).decode("utf-8")
+ICON_CDN_URL = base64.b64decode(BASE64).decode("utf-8")
 
-# ✅ Vercel-safe: same folder as app.py
-BASE_DIR = os.path.dirname(__file__)
-
-# ✅ Your existing fonts (root)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FONT_BOLD_PATH = os.path.join(BASE_DIR, "arial_unicode_bold.otf")
 FONT_REGULAR_PATH = os.path.join(BASE_DIR, "NotoSansCherokee.ttf")
 
-timeout = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
+HTTP_TIMEOUT = httpx.Timeout(connect=6.0, read=15.0, write=10.0, pool=10.0)
+LANCZOS_FILTER = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 
-client = httpx.AsyncClient(
-    headers={"User-Agent": "Mozilla/5.0"},
-    timeout=timeout,
-    follow_redirects=True,
-    limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
-)
-
-process_pool = ThreadPoolExecutor(max_workers=4)
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    yield
-    try:
-        await client.aclose()
-    except Exception:
-        pass
-    try:
-        process_pool.shutdown(wait=False, cancel_futures=True)
-    except Exception:
-        pass
-
-
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(title="Ayan Banner API (OB56)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -69,75 +42,167 @@ app.add_middleware(
 )
 
 
-# ================= FONT LOADER (VERCEL SAFE) =================
+# ================= FONT LOADER =================
 def load_font(size: int, bold: bool = False):
-    path = FONT_BOLD_PATH if bold else FONT_REGULAR_PATH
-
-    try:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size)
-    except Exception:
-        pass
-
-    try:
-        other = FONT_REGULAR_PATH if bold else FONT_BOLD_PATH
-        if os.path.exists(other):
-            return ImageFont.truetype(other, size)
-    except Exception:
-        pass
-
+    candidates = [FONT_BOLD_PATH, FONT_REGULAR_PATH] if bold else [FONT_REGULAR_PATH, FONT_BOLD_PATH]
+    for path in candidates:
+        try:
+            if os.path.exists(path):
+                return ImageFont.truetype(path, size)
+        except Exception:
+            pass
     return ImageFont.load_default()
 
 
-# ================= INFO FETCH =================
-async def fetch_info(uid: str, retries: int = 3, delay: float = 0.6):
-    url = f"{INFO_API_URL}?uid={uid}"
-    last_err = None
+# ================= DATA EXTRACTION =================
+def _pick_val(sources: List[Dict[str, Any]], keys: List[str], default: Any = None):
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for k in keys:
+            if k in src and src[k] not in (None, ""):
+                return src[k]
+        lower_map = {str(sk).lower(): sv for sk, sv in src.items()}
+        for k in keys:
+            val = lower_map.get(k.lower())
+            if val not in (None, ""):
+                return val
+    return default
 
+
+def _extract_player_data(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+
+    payload = raw
+    for wrap_key in ("data", "result", "player", "response"):
+        sub = raw.get(wrap_key)
+        if isinstance(sub, dict) and sub:
+            payload = sub
+            break
+
+    basic_keys = ("BasicInformation", "basicInfo", "basic_info", "AccountInfo", "accountInfo", "playerInfo", "info")
+    guild_keys = ("GuildInformation", "clanBasicInfo", "ClanInfo", "guildInfo", "guild_info", "clanInfo", "GuildInfo", "clan")
+    profile_keys = ("profileInfo", "ProfileInfo", "socialInfo", "equipped", "EquippedItems")
+
+    basic_sources: List[Dict[str, Any]] = []
+    for k in basic_keys:
+        if isinstance(payload.get(k), dict):
+            basic_sources.append(payload[k])
+    for k in profile_keys:
+        if isinstance(payload.get(k), dict):
+            basic_sources.append(payload[k])
+    basic_sources.append(payload)
+    if payload is not raw:
+        basic_sources.append(raw)
+
+    guild_sources: List[Dict[str, Any]] = []
+    for k in guild_keys:
+        if isinstance(payload.get(k), dict):
+            guild_sources.append(payload[k])
+    guild_sources.append(payload)
+
+    name = _pick_val(basic_sources, ["Name", "AccountName", "nickname", "nick", "playerName", "name"], "")
+    level = _pick_val(basic_sources, ["Level", "AccountLevel", "level", "lvl"], None)
+    guild_name = _pick_val(guild_sources, ["GuildName", "clanName", "guildName", "clan_name", "guild_name", "name"], "")
+    if guild_name == name and "GuildName" not in str(guild_sources[0] if guild_sources else {}):
+        guild_name = ""
+
+    avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
+    banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
+    pin_id = _pick_val(basic_sources, ["PinId", "pinId", "pin_id", "pin"], 0)
+
+    avatar_url = _pick_val(basic_sources, ["avatarUrl", "avatar_url", "headPicUrl"], "")
+    banner_url = _pick_val(basic_sources, ["bannerUrl", "banner_url", "bannerPicUrl"], "")
+    pin_url = _pick_val(basic_sources, ["pinUrl", "pin_url"], "")
+
+    if not name and level is None and not avatar_id and not banner_id:
+        return {}
+
+    return {
+        "AccountName": str(name or "Unknown"),
+        "AccountLevel": str(level if level is not None else "0"),
+        "GuildName": str(guild_name or ""),
+        "AvatarId": avatar_id or 0,
+        "BannerId": banner_id or 0,
+        "PinId": pin_id or 0,
+        "AvatarUrl": str(avatar_url or ""),
+        "BannerUrl": str(banner_url or ""),
+        "PinUrl": str(pin_url or ""),
+    }
+
+
+# ================= HTTP FETCHERS =================
+async def fetch_info(client: httpx.AsyncClient, uid: str, region: Optional[str] = None, retries: int = 3) -> Dict[str, Any]:
+    params: Dict[str, str] = {"uid": str(uid).strip()}
+    if region:
+        params["region"] = str(region).strip().upper()
+
+    last_err = "Unknown error"
     for attempt in range(1, retries + 1):
         try:
-            resp = await client.get(url)
+            resp = await client.get(INFO_API_URL, params=params)
             if resp.status_code == 200:
-                return resp.json()
-            raise HTTPException(status_code=502, detail=f"Info API Error: {resp.status_code}")
-        except httpx.TimeoutException as e:
-            last_err = e
-            if attempt < retries:
-                await asyncio.sleep(delay * attempt)
-                continue
-            raise HTTPException(status_code=504, detail="Info API timeout")
+                data = resp.json()
+                if isinstance(data, dict) and str(data.get("status", "")).lower() == "error":
+                    raise HTTPException(status_code=404, detail=data.get("error") or "Account not found")
+                if isinstance(data, dict) and data.get("error") and not any(
+                    k in data for k in ("BasicInformation", "basicInfo", "AccountInfo", "nickname", "Name", "data")
+                ):
+                    raise HTTPException(status_code=404, detail=str(data.get("error")))
+                return data
+            if resp.status_code in (400, 404):
+                raise HTTPException(status_code=404, detail=f"Account not found (HTTP {resp.status_code})")
+            last_err = f"Info API HTTP {resp.status_code}"
+        except HTTPException:
+            raise
+        except httpx.TimeoutException:
+            last_err = "Info API timeout"
         except httpx.RequestError as e:
-            last_err = e
-            if attempt < retries:
-                await asyncio.sleep(delay * attempt)
-                continue
-            raise HTTPException(status_code=502, detail="Info API request failed")
+            last_err = f"Info API request failed: {e}"
+        except ValueError:
+            last_err = "Info API returned invalid JSON"
 
-    raise HTTPException(status_code=502, detail=f"Info API failed: {last_err}")
+        if attempt < retries:
+            await asyncio.sleep(0.5 * attempt)
+
+    raise HTTPException(status_code=502, detail=last_err)
 
 
-async def fetch_image_bytes(item_id):
-    if not item_id or str(item_id) == "0":
-        return None
+async def fetch_image_bytes(client: httpx.AsyncClient, item_id: Any, direct_url: str = "") -> Optional[bytes]:
+    urls: List[str] = []
+    if direct_url and str(direct_url).startswith("http"):
+        urls.append(str(direct_url))
+    sid = str(item_id or "").strip()
+    if sid and sid != "0" and sid.lower() != "none":
+        urls.append(f"{ICON_CDN_URL}/{sid}.png")
 
-    url = f"{info_URL}/{item_id}.png"
-    try:
-        resp = await client.get(url)
-        if resp.status_code == 200 and resp.content:
-            return resp.content
-    except Exception:
-        pass
+    for url in urls:
+        try:
+            resp = await client.get(url, timeout=httpx.Timeout(6.0, connect=3.0))
+            if resp.status_code == 200 and resp.content and len(resp.content) > 50:
+                return resp.content
+        except Exception:
+            pass
     return None
 
 
-def bytes_to_image(img_bytes):
+def bytes_to_image(img_bytes: Optional[bytes]) -> Image.Image:
     if img_bytes:
-        return Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+        try:
+            return Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+        except Exception:
+            pass
     return Image.new("RGBA", (100, 100), (0, 0, 0, 0))
 
 
 # ================= IMAGE PROCESS =================
-def process_banner_image(data, avatar_bytes, banner_bytes, pin_bytes):
+def process_banner_image(
+    data: Dict[str, Any],
+    avatar_bytes: Optional[bytes],
+    banner_bytes: Optional[bytes],
+    pin_bytes: Optional[bytes],
+) -> io.BytesIO:
     avatar_img = bytes_to_image(avatar_bytes)
     banner_img = bytes_to_image(banner_bytes)
     pin_img = bytes_to_image(pin_bytes)
@@ -150,7 +215,7 @@ def process_banner_image(data, avatar_bytes, banner_bytes, pin_bytes):
 
     # Avatar crop
     zoom_size = int(TARGET_HEIGHT * AVATAR_ZOOM)
-    avatar_img = avatar_img.resize((zoom_size, zoom_size), Image.LANCZOS)
+    avatar_img = avatar_img.resize((zoom_size, zoom_size), LANCZOS_FILTER)
 
     center_x = zoom_size // 2
     center_y = zoom_size // 2
@@ -162,7 +227,7 @@ def process_banner_image(data, avatar_bytes, banner_bytes, pin_bytes):
     bottom = top + TARGET_HEIGHT
 
     avatar_img = avatar_img.crop((left, top, right, bottom))
-    av_w, av_h = avatar_img.size
+    av_w, _ = avatar_img.size
 
     # Banner crop
     b_w, b_h = banner_img.size
@@ -177,34 +242,53 @@ def process_banner_image(data, avatar_bytes, banner_bytes, pin_bytes):
         banner_img = banner_img.crop((crop_left, crop_top, crop_right, crop_bottom))
 
     b_w, b_h = banner_img.size
-    new_banner_w = int(TARGET_HEIGHT * (b_w / b_h) * 2) if b_h else 800
-    banner_img = banner_img.resize((new_banner_w, TARGET_HEIGHT), Image.LANCZOS)
+    new_banner_w = max(600, int(TARGET_HEIGHT * (b_w / b_h) * 2) if b_h else 800)
+    banner_img = banner_img.resize((new_banner_w, TARGET_HEIGHT), LANCZOS_FILTER)
 
     final_w = av_w + new_banner_w
-    combined = Image.new("RGBA", (final_w, TARGET_HEIGHT))
+    combined = Image.new("RGBA", (final_w, TARGET_HEIGHT), (18, 22, 32, 255))
 
-    combined.paste(avatar_img, (0, 0))
-    combined.paste(banner_img, (av_w, 0))
+    combined.paste(avatar_img, (0, 0), avatar_img)
+    combined.paste(banner_img, (av_w, 0), banner_img)
 
     draw = ImageDraw.Draw(combined)
 
-    # Fonts
-    font_large = load_font(125, bold=True)
-    font_small = load_font(95, bold=True)
+    def fit_font(text_val: str, start_size: int, min_size: int, max_w: int):
+        sz = start_size
+        fnt = load_font(sz, bold=True)
+        while sz > min_size and text_val:
+            try:
+                box = draw.textbbox((0, 0), text_val, font=fnt)
+                if (box[2] - box[0]) <= max_w:
+                    break
+            except Exception:
+                break
+            sz -= 8
+            fnt = load_font(sz, bold=True)
+        return fnt
+
+    max_text_w = max(200, new_banner_w - 90)
+    font_large = fit_font(name, 125, 65, max_text_w)
+    font_small = fit_font(guild, 95, 55, max_text_w)
     font_level = load_font(50, bold=True)
 
     def safe_text(draw_obj, x, y, text, font, stroke=3):
-        for dx in range(-stroke, stroke + 1):
-            for dy in range(-stroke, stroke + 1):
-                draw_obj.text((x + dx, y + dy), text, font=font, fill="black")
-        draw_obj.text((x, y), text, font=font, fill="white")
+        if not text:
+            return
+        try:
+            draw_obj.text((x, y), text, font=font, fill="white", stroke_width=stroke, stroke_fill="black")
+        except TypeError:
+            for dx in range(-stroke, stroke + 1):
+                for dy in range(-stroke, stroke + 1):
+                    draw_obj.text((x + dx, y + dy), text, font=font, fill="black")
+            draw_obj.text((x, y), text, font=font, fill="white")
 
     safe_text(draw, av_w + 65, 40, name, font_large, stroke=4)
     safe_text(draw, av_w + 65, 220, guild, font_small, stroke=3)
 
     # Pin
-    if pin_img.size != (100, 100):
-        pin_img = pin_img.resize((130, 130), Image.LANCZOS)
+    if pin_bytes and pin_img.size != (100, 100):
+        pin_img = pin_img.resize((130, 130), LANCZOS_FILTER)
         combined.paste(pin_img, (0, TARGET_HEIGHT - 130), pin_img)
 
     lvl_text = f"Lvl.{level}"
@@ -229,70 +313,45 @@ def process_banner_image(data, avatar_bytes, banner_bytes, pin_bytes):
     return img_io
 
 
+# ================= ROUTES =================
 @app.get("/")
 async def home():
-    return {"status": "Banner API Running", "endpoint": "/shappno-banner?uid=UID"}
+    return {
+        "status": "Banner API Running (OB56)",
+        "info_api": INFO_API_URL,
+        "endpoint": "/banner?uid=UID",
+        "debug": "/debug?uid=UID",
+    }
+
+
+@app.get("/debug")
+async def debug_info(uid: str = Query(...), region: Optional[str] = Query(None)):
+    async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}, timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
+        raw = await fetch_info(client, uid, region=region)
+    parsed = _extract_player_data(raw)
+    return {"parsed": parsed, "raw": raw}
 
 
 @app.get("/banner")
-async def get_banner(uid: str):
-    if not uid:
-        raise HTTPException(status_code=400, detail="UID required")
+@app.get("/shappno-banner")
+async def get_banner(uid: str = Query(...), region: Optional[str] = Query(None)):
+    uid_clean = str(uid or "").strip()
+    if not uid_clean or not uid_clean.isdigit():
+        raise HTTPException(status_code=400, detail="Valid numeric UID required")
 
-    # =============================================
-    # Info API থেকে সব ডেটা নেওয়া
-    # =============================================
-    data = await fetch_info(uid)
-    
-    # ডেটা পার্স করা
-    if isinstance(data, dict) and data.get("status") == "success":
-        payload = data
-    else:
-        payload = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+    async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}, timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
+        raw = await fetch_info(client, uid_clean, region=region)
+        banner_data = _extract_player_data(raw)
+        if not banner_data:
+            raise HTTPException(status_code=404, detail="Account not found in Info API response")
 
-    # BasicInformation এবং GuildInformation থেকে ডেটা নেওয়া
-    basic = payload.get("BasicInformation", {}) if isinstance(payload, dict) else {}
-    guild = payload.get("GuildInformation", {}) if isinstance(payload, dict) else {}
-    
-    # যদি BasicInformation না থাকে তাহলে basicInfo চেক
-    if not basic:
-        basic = payload.get("basicInfo", {}) if isinstance(payload, dict) else {}
-    
-    if not basic:
-        raise HTTPException(status_code=404, detail="Account not found")
+        avatar, banner, pin = await asyncio.gather(
+            fetch_image_bytes(client, banner_data.get("AvatarId"), banner_data.get("AvatarUrl", "")),
+            fetch_image_bytes(client, banner_data.get("BannerId"), banner_data.get("BannerUrl", "")),
+            fetch_image_bytes(client, banner_data.get("PinId"), banner_data.get("PinUrl", "")),
+        )
 
-    # সব ডেটা এক্সট্রাক্ট
-    name = basic.get("Name", basic.get("nickname", "Unknown"))
-    level = basic.get("Level", basic.get("level", "0"))
-    guild_name = guild.get("GuildName", guild.get("clanName", ""))
-    
-    # ID গুলো
-    avatar_id = basic.get("AvatarId", basic.get("headPic", basic.get("avatarId", 0)))
-    banner_id = basic.get("BannerId", basic.get("bannerId", basic.get("banner", 0)))
-    pin_id = basic.get("PinId", basic.get("pinId", 0))
-
-    # ইমেজ ফেচ
-    avatar_task = fetch_image_bytes(avatar_id)
-    banner_task = fetch_image_bytes(banner_id)
-    pin_task = fetch_image_bytes(pin_id)
-
-    avatar, banner, pin = await asyncio.gather(avatar_task, banner_task, pin_task)
-
-    banner_data = {
-        "AccountLevel": level,
-        "AccountName": name,
-        "GuildName": guild_name,
-    }
-
-    loop = asyncio.get_event_loop()
-    img_io = await loop.run_in_executor(
-        process_pool,
-        process_banner_image,
-        banner_data,
-        avatar,
-        banner,
-        pin,
-    )
+    img_io = await asyncio.to_thread(process_banner_image, banner_data, avatar, banner, pin)
 
     return Response(
         content=img_io.getvalue(),
