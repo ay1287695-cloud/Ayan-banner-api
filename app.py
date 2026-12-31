@@ -76,28 +76,6 @@ def _pick_val(sources: List[Dict[str, Any]], keys: List[str], default: Any = Non
     return default
 
 
-def _deep_find_key(obj: Any, keys: List[str], depth: int = 0):
-    if depth > 5:
-        return None
-    if isinstance(obj, dict):
-        lower_map = {str(k).lower(): v for k, v in obj.items()}
-        for k in keys:
-            v = lower_map.get(k.lower())
-            if v not in (None, "", 0) and not isinstance(v, (dict, list)):
-                return v
-        for v in obj.values():
-            if isinstance(v, (dict, list)):
-                res = _deep_find_key(v, keys, depth + 1)
-                if res not in (None, "", 0):
-                    return res
-    elif isinstance(obj, list):
-        for item in obj:
-            res = _deep_find_key(item, keys, depth + 1)
-            if res not in (None, "", 0):
-                return res
-    return None
-
-
 def _extract_player_data(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
@@ -127,9 +105,6 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     level = _pick_val(basic_sources, ["Level", "AccountLevel", "level", "lvl"], None)
     avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
     banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
-    pin_id = _pick_val(basic_sources, ["PinId", "pinId", "pin_id", "pin"], 0)
-    if not pin_id:
-        pin_id = _deep_find_key(raw, ["PinId", "pinId", "pin_id"]) or 0
 
     # Free Fire ID rule: 901... = Banner, 902... = Avatar
     av_s = str(avatar_id or "").strip()
@@ -139,7 +114,6 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
 
     avatar_url = _pick_val(basic_sources, ["avatarUrl", "avatar_url", "headPicUrl"], "")
     banner_url = _pick_val(basic_sources, ["bannerUrl", "banner_url", "bannerPicUrl"], "")
-    pin_url = _pick_val(basic_sources, ["pinUrl", "pin_url"], "")
 
     if not name and level is None and not avatar_id and not banner_id:
         return {}
@@ -149,10 +123,8 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
         "AccountLevel": str(level if level is not None else "0"),
         "AvatarId": avatar_id or 0,
         "BannerId": banner_id or 0,
-        "PinId": pin_id or 0,
         "AvatarUrl": str(avatar_url or ""),
         "BannerUrl": str(banner_url or ""),
-        "PinUrl": str(pin_url or ""),
     }
 
 
@@ -220,35 +192,36 @@ def bytes_to_image(img_bytes: Optional[bytes]) -> Image.Image:
     return Image.new("RGBA", (100, 100), (0, 0, 0, 0))
 
 
+def _crop_avatar_square(avatar_bytes: Optional[bytes], target_height: int = 400) -> Image.Image:
+    avatar_img = bytes_to_image(avatar_bytes)
+    zoom_size = int(target_height * AVATAR_ZOOM)
+    avatar_img = avatar_img.resize((zoom_size, zoom_size), LANCZOS_FILTER)
+
+    center_x = zoom_size // 2
+    center_y = zoom_size // 2
+    half_target = target_height // 2
+
+    left = center_x - half_target - AVATAR_SHIFT_X
+    top = center_y - half_target - AVATAR_SHIFT_Y
+    right = left + target_height
+    bottom = top + target_height
+
+    return avatar_img.crop((left, top, right, bottom))
+
+
 # ================= IMAGE PROCESS =================
 def process_banner_image(
     data: Dict[str, Any],
     avatar_bytes: Optional[bytes],
     banner_bytes: Optional[bytes],
 ) -> io.BytesIO:
-    avatar_img = bytes_to_image(avatar_bytes)
-    banner_img = bytes_to_image(banner_bytes)
+    TARGET_HEIGHT = 400
+    avatar_img = _crop_avatar_square(avatar_bytes, TARGET_HEIGHT)
+    av_w, _ = avatar_img.size
 
+    banner_img = bytes_to_image(banner_bytes)
     level = str(data.get("AccountLevel", "0"))
     name = _clean_render_text(data.get("AccountName", "Unknown")) or "Unknown"
-
-    TARGET_HEIGHT = 400
-
-    # Avatar crop
-    zoom_size = int(TARGET_HEIGHT * AVATAR_ZOOM)
-    avatar_img = avatar_img.resize((zoom_size, zoom_size), LANCZOS_FILTER)
-
-    center_x = zoom_size // 2
-    center_y = zoom_size // 2
-    half_target = TARGET_HEIGHT // 2
-
-    left = center_x - half_target - AVATAR_SHIFT_X
-    top = center_y - half_target - AVATAR_SHIFT_Y
-    right = left + TARGET_HEIGHT
-    bottom = top + TARGET_HEIGHT
-
-    avatar_img = avatar_img.crop((left, top, right, bottom))
-    av_w, _ = avatar_img.size
 
     # Banner crop
     b_w, b_h = banner_img.size
@@ -303,13 +276,7 @@ def process_banner_image(
                     draw_obj.text((x + dx, y + dy), text, font=font, fill="black")
             draw_obj.text((x, y), text, font=font, fill="white")
 
-    # Name centered cleanly on banner (no guild)
-    try:
-        nb = draw.textbbox((0, 0), name, font=font_large)
-        name_y = max(40, (TARGET_HEIGHT - (nb[3] - nb[1])) // 2 - 20)
-    except Exception:
-        name_y = 115
-    safe_text(draw, av_w + 65, name_y, name, font_large, stroke=4)
+    safe_text(draw, av_w + 65, 40, name, font_large, stroke=4)
 
     lvl_text = f"Lvl.{level}"
     bbox = draw.textbbox((0, 0), lvl_text, font=font_level)
@@ -333,12 +300,10 @@ def process_banner_image(
     return img_io
 
 
-def process_mini_image(pin_bytes: bytes) -> io.BytesIO:
-    pin_img = Image.open(io.BytesIO(pin_bytes)).convert("RGBA")
-    if pin_img.width < 200 or pin_img.height < 200:
-        pin_img = pin_img.resize((256, 256), LANCZOS_FILTER)
+def process_mini_image(avatar_bytes: bytes) -> io.BytesIO:
+    avatar_img = _crop_avatar_square(avatar_bytes, 400)
     img_io = io.BytesIO()
-    pin_img.save(img_io, "PNG")
+    avatar_img.save(img_io, "PNG")
     img_io.seek(0)
     return img_io
 
@@ -351,7 +316,7 @@ async def home():
         "info_api": INFO_API_URL,
         "endpoints": {
             "full_banner": "/banner?uid=UID",
-            "mini_banner": "/mini?uid=UID",
+            "mini_avatar": "/mini?uid=UID",
             "debug": "/debug?uid=UID",
         },
     }
@@ -377,19 +342,14 @@ async def get_mini_banner(uid: str = Query(...), region: Optional[str] = Query(N
         if not banner_data:
             raise HTTPException(status_code=404, detail="Account not found")
 
-        pin_id = banner_data.get("PinId")
-        pin_url = banner_data.get("PinUrl", "")
-        if (not pin_id or str(pin_id) == "0") and not pin_url:
-            raise HTTPException(status_code=404, detail="No mini banner (Pin) equipped on this UID")
-
-        pin_bytes = await fetch_image_bytes(client, pin_id, pin_url)
-        if not pin_bytes:
-            raise HTTPException(status_code=404, detail="Mini banner image not found")
+        avatar_bytes = await fetch_image_bytes(client, banner_data.get("AvatarId"), banner_data.get("AvatarUrl", ""))
+        if not avatar_bytes:
+            raise HTTPException(status_code=404, detail="Avatar image not found")
 
     try:
-        img_io = await asyncio.to_thread(process_mini_image, pin_bytes)
+        img_io = await asyncio.to_thread(process_mini_image, avatar_bytes)
     except Exception:
-        raise HTTPException(status_code=500, detail="Invalid mini banner image")
+        raise HTTPException(status_code=500, detail="Invalid avatar image")
 
     return Response(
         content=img_io.getvalue(),
