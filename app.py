@@ -151,22 +151,26 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
     avatar_id = _pick_val(basic_sources, ["AvatarId", "AccountAvatarId", "headPic", "avatarId", "avatar_id", "avatar", "head_pic"], 0)
     banner_id = _pick_val(basic_sources, ["BannerId", "AccountBannerId", "bannerId", "banner_id", "banner", "bannerPic"], 0)
 
-    # Extract Prime Level & Prime Points from prime_info / primeInfo
+    # Extract REAL Prime Level from raw_all_fields["1"]["76"]["2"] (verified OB56!)
     prime_level_raw = 0
     prime_points = 0
+    raw_tree = raw.get("raw_all_fields") if isinstance(raw.get("raw_all_fields"), dict) else {}
+    raw_basic = raw_tree.get("1") if isinstance(raw_tree.get("1"), dict) else {}
+    raw_f76 = raw_basic.get("76") if isinstance(raw_basic.get("76"), dict) else {}
+    has_real_f76 = "2" in raw_f76
+    if has_real_f76:
+        prime_level_raw = _to_int(raw_f76.get("2"))
+
     for p_key in ("prime_info", "primeInfo", "PrimeInfo"):
         p_obj = payload.get(p_key) or raw.get(p_key)
         if isinstance(p_obj, dict):
-            prime_level_raw = _to_int(_pick_val([p_obj], ["prime_level", "primeLevel", "level", "prime"], 0))
+            if not has_real_f76:
+                prime_level_raw = _to_int(_pick_val([p_obj], ["prime_level", "primeLevel", "level", "prime"], 0))
             prime_points = _to_int(_pick_val([p_obj], ["prime_points", "primePoints", "points", "point"], 0))
             break
-    if not prime_level_raw:
-        prime_level_raw = _to_int(_pick_val(basic_sources, ["prime_level", "primeLevel", "prime"], 0))
-    if not prime_points:
-        prime_points = _to_int(_pick_val(basic_sources, ["prime_points", "primePoints"], 0))
 
-    prime_level = _calc_prime_level(prime_level_raw, prime_points)
-    is_prime8 = bool(prime_level >= 8 or prime_points >= 200000)
+    prime_level = prime_level_raw if has_real_f76 else _calc_prime_level(prime_level_raw, prime_points)
+    is_prime8 = bool(prime_level >= 8)
 
     # Free Fire ID rule: 901... = Banner, 902... = Avatar
     av_s = str(avatar_id or "").strip()
@@ -195,7 +199,7 @@ def _extract_player_data(raw: Any) -> Dict[str, Any]:
 
 # ================= HTTP FETCHERS =================
 async def fetch_info(client: httpx.AsyncClient, uid: str, region: Optional[str] = None, retries: int = 3) -> Dict[str, Any]:
-    params: Dict[str, str] = {"uid": str(uid).strip()}
+    params: Dict[str, str] = {"uid": str(uid).strip(), "raw": "1"}
     if region:
         r_clean = str(region).strip().upper()
         params["region"] = r_clean
